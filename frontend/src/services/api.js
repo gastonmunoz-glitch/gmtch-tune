@@ -91,11 +91,24 @@ const nombreDesdeContentDisposition = (valor) => {
   return simple?.[1] || "";
 };
 
-export const descargarArchivoAutenticado = async (ruta, nombreFallback = "archivo") => {
+export const descargarArchivoAutenticado = async (
+  ruta,
+  nombreFallback = "archivo",
+  opciones = {}
+) => {
   let response;
   try {
-    response = await api.get(ruta, { responseType: "blob" });
+    response = await api.get(ruta, {
+      responseType: "blob",
+      timeout: 0,
+      signal: opciones.signal,
+    });
   } catch (error) {
+    if (axios.isCancel(error) || error.code === "ERR_CANCELED") {
+      error.mensajeDescarga = "Descarga cancelada.";
+      throw error;
+    }
+
     const data = error.response?.data;
     if (data instanceof Blob) {
       try {
@@ -105,6 +118,16 @@ export const descargarArchivoAutenticado = async (ruta, nombreFallback = "archiv
         // La respuesta no contiene un error JSON legible.
       }
     }
+
+    if (!error.mensajeDescarga) {
+      const mensajesPorEstado = {
+        401: "Tu sesion expiro. Vuelve a iniciar sesion.",
+        403: "No tienes permiso para descargar este archivo.",
+        404: "El archivo solicitado no esta disponible.",
+      };
+      error.mensajeDescarga = mensajesPorEstado[error.response?.status] || "";
+    }
+
     throw error;
   }
 
@@ -113,16 +136,17 @@ export const descargarArchivoAutenticado = async (ruta, nombreFallback = "archiv
     nombreFallback;
   const blob = response.data instanceof Blob ? response.data : new Blob([response.data]);
   const urlTemporal = window.URL.createObjectURL(blob);
-  const enlace = document.createElement("a");
+  let enlace;
 
   try {
+    enlace = document.createElement("a");
     enlace.href = urlTemporal;
     enlace.download = nombre;
     enlace.rel = "noopener";
     document.body.appendChild(enlace);
     enlace.click();
   } finally {
-    enlace.remove();
+    enlace?.remove();
     window.setTimeout(() => window.URL.revokeObjectURL(urlTemporal), 0);
   }
 

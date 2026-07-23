@@ -154,7 +154,7 @@ const resolverResponsableDesdeBody = async (
     );
   }
 
-  if ((tieneCampoId || tieneCampoTexto) && obligatorio) {
+  if (obligatorio) {
     throw crearErrorHttp(400, "Debes seleccionar un responsable activo.", {
       codigo: "RESPONSABLE_REQUERIDO",
     });
@@ -707,6 +707,135 @@ const ROLES_MATERIAL_RECUPERADO = [
 
 const ROLES_JEFATURA_URGENTE = ["OWNER", "ADMIN", "SUPERVISOR"];
 const ROLES_OVERRIDE_COMERCIAL = ["OWNER", "ADMIN"];
+const ROLES_GESTION_ASIGNACIONES = ["OWNER", "ADMIN", "SUPERVISOR"];
+const RESPONSABLES_CREACION_ORDEN_CONFIG = [
+  ...RESPONSABLES_ORDEN_CONFIG.filter(
+    (config) => config.campoId !== "recepcionado_por_id"
+  ),
+  {
+    campoId: "responsable_tecnico_id",
+    campoTexto: "responsable_tecnico_texto",
+  },
+  {
+    campoId: "responsable_tecnico_id",
+    campoTexto: "responsable_tecnico",
+  },
+];
+const RESPONSABLE_ITEM_CONFIG = [
+  {
+    campoId: "responsable_id",
+    campoTexto: "responsable",
+  },
+];
+
+const obtenerCamposAsignacionModificados = (
+  body = {},
+  recurso = {},
+  configuraciones = RESPONSABLES_ORDEN_CONFIG
+) => {
+  const campos = [];
+
+  for (const config of configuraciones) {
+    const cambiaId =
+      Object.prototype.hasOwnProperty.call(body, config.campoId) &&
+      limpiarTexto(body[config.campoId]) !==
+        limpiarTexto(recurso?.[config.campoId]);
+    const cambiaTexto =
+      Object.prototype.hasOwnProperty.call(body, config.campoTexto) &&
+      limpiarTexto(body[config.campoTexto]) !==
+        limpiarTexto(recurso?.[config.campoTexto]);
+
+    if (cambiaId || cambiaTexto) campos.push(config.campoId);
+  }
+
+  return [...new Set(campos)];
+};
+
+const validarPermisoCambioAsignacionesOrden = ({
+  req,
+  body,
+  orden,
+  configuraciones = RESPONSABLES_ORDEN_CONFIG,
+}) => {
+  const campos = obtenerCamposAsignacionModificados(
+    body,
+    orden,
+    configuraciones
+  );
+
+  if (campos.length && !tieneRol(req, ROLES_GESTION_ASIGNACIONES)) {
+    throw crearErrorHttp(
+      403,
+      "Solo jefatura puede asignar o cambiar responsables de una orden.",
+      {
+        codigo: "ASIGNACION_RESPONSABLE_NO_AUTORIZADA",
+        campos,
+      }
+    );
+  }
+
+  return campos;
+};
+
+const resolverResponsableMaterialDesdeBody = async ({
+  req,
+  body = {},
+  empresaId,
+}) => {
+  const tieneCampoResponsable =
+    Object.prototype.hasOwnProperty.call(body, "responsable_id") ||
+    Object.prototype.hasOwnProperty.call(body, "responsable");
+  const intentaElegirResponsable = Boolean(
+    limpiarTexto(body.responsable_id) || limpiarTexto(body.responsable)
+  );
+
+  if (tieneCampoResponsable && rolActual(req) === "MECANICO") {
+    throw crearErrorHttp(
+      403,
+      "Mecanico no puede elegir responsable; el registro se atribuye al usuario autenticado.",
+      { codigo: "ASIGNACION_RESPONSABLE_NO_AUTORIZADA" }
+    );
+  }
+
+  if (
+    intentaElegirResponsable &&
+    !tieneRol(req, ROLES_GESTION_ASIGNACIONES)
+  ) {
+    throw crearErrorHttp(
+      403,
+      "Solo jefatura puede elegir otro responsable para material recuperado.",
+      { codigo: "ASIGNACION_RESPONSABLE_NO_AUTORIZADA" }
+    );
+  }
+
+  if (limpiarTexto(body.responsable_id)) {
+    return resolverResponsableDesdeBody(
+      body,
+      "responsable_id",
+      "responsable",
+      { obligatorio: true, empresaId }
+    );
+  }
+
+  if (limpiarTexto(body.responsable)) {
+    throw crearErrorHttp(
+      400,
+      "Debes seleccionar responsable_id desde usuarios activos para registrar material.",
+      { codigo: "RESPONSABLE_REQUERIDO" }
+    );
+  }
+
+  const actorId = usuarioActualId(req);
+  if (!actorId) return null;
+
+  return {
+    id: actorId,
+    texto: usuarioActual(req),
+    usuario: req.usuario || req.user || null,
+    legacy: false,
+  };
+};
+
 const ADVERTENCIAS_REGULARIZACION_URGENTE = [
   "KILOMETRAJE_PENDIENTE",
   "SINTOMAS_PENDIENTES",
@@ -2690,6 +2819,13 @@ const crearOrden = async (req, res) => {
       });
     }
 
+    validarPermisoCambioAsignacionesOrden({
+      req,
+      body: req.body,
+      orden: {},
+      configuraciones: RESPONSABLES_CREACION_ORDEN_CONFIG,
+    });
+
     const prioridadExplicita = modoUrgente
       ? "URGENTE"
       : limpiarTexto(req.body.prioridad);
@@ -2991,6 +3127,12 @@ const actualizarOrden = async (req, res) => {
         campos: camposComerciales,
       });
     }
+
+    validarPermisoCambioAsignacionesOrden({
+      req,
+      body: req.body,
+      orden,
+    });
 
     const payload = {};
 
@@ -3634,36 +3776,16 @@ const crearItemOrden = async (req, res) => {
   let transaction = null;
 
   try {
+    const empresaId = obtenerEmpresaIdRequerida(req);
     await prepararColumnas();
 
     if (!tieneRol(req, ROLES_GESTION_ITEMS)) {
       return enviarErrorPermiso(res);
     }
 
-    const tipoServicio = limpiarTexto(req.body.tipo_servicio);
-
-    if (!tipoServicio) {
-      return res.status(400).json({
-        error: "Debes indicar tipo_servicio",
-      });
-    }
-
-    const responsableResuelto = await resolverResponsableDesdeBody(
-      req.body,
-      "responsable_id",
-      "responsable",
-      { obligatorio: true }
-    );
-
-    const cantidad = Math.max(normalizarDecimal(req.body.cantidad, 1), 0);
-    const precioUnitario = Math.max(
-      normalizarDecimal(req.body.precio_unitario, 0),
-      0
-    );
-    const subtotal = calcularSubtotalItem(cantidad, precioUnitario);
-
     transaction = await sequelize.transaction();
-    const orden = await OrdenTrabajo.findByPk(req.params.id, {
+    const orden = await OrdenTrabajo.findOne({
+      where: { id: req.params.id, empresaId },
       transaction,
       lock: transaction.LOCK.UPDATE,
     });
@@ -3693,6 +3815,35 @@ const crearItemOrden = async (req, res) => {
       );
     }
 
+    const tipoServicio = limpiarTexto(req.body.tipo_servicio);
+
+    if (!tipoServicio) {
+      throw crearErrorHttp(400, "Debes indicar tipo_servicio", {
+        codigo: "TIPO_SERVICIO_REQUERIDO",
+      });
+    }
+
+    validarPermisoCambioAsignacionesOrden({
+      req,
+      body: req.body,
+      orden: {},
+      configuraciones: RESPONSABLE_ITEM_CONFIG,
+    });
+
+    const responsableResuelto = await resolverResponsableDesdeBody(
+      req.body,
+      "responsable_id",
+      "responsable",
+      { obligatorio: true, empresaId }
+    );
+
+    const cantidad = Math.max(normalizarDecimal(req.body.cantidad, 1), 0);
+    const precioUnitario = Math.max(
+      normalizarDecimal(req.body.precio_unitario, 0),
+      0
+    );
+    const subtotal = calcularSubtotalItem(cantidad, precioUnitario);
+
     const overrideGuardiaItem = await validarGuardiaResponsableUrgente({
       req,
       usuario: responsableResuelto.usuario,
@@ -3701,6 +3852,7 @@ const crearItemOrden = async (req, res) => {
 
     const item = await OrdenServicioItem.create(
       {
+        empresaId,
         ordenId: orden.id,
         tipo_servicio: tipoServicio,
         categoria: normalizarCategoriaItem(req.body.categoria),
@@ -3839,6 +3991,7 @@ const actualizarItemOrden = async (req, res) => {
   let transaction = null;
 
   try {
+    const empresaId = obtenerEmpresaIdRequerida(req);
     await prepararColumnas();
 
     if (!tieneRol(req, ROLES_GESTION_ITEMS)) {
@@ -3846,7 +3999,8 @@ const actualizarItemOrden = async (req, res) => {
     }
 
     transaction = await sequelize.transaction();
-    const orden = await OrdenTrabajo.findByPk(req.params.id, {
+    const orden = await OrdenTrabajo.findOne({
+      where: { id: req.params.id, empresaId },
       transaction,
       lock: transaction.LOCK.UPDATE,
     });
@@ -3877,6 +4031,7 @@ const actualizarItemOrden = async (req, res) => {
       where: {
         id: req.params.itemId,
         ordenId: orden.id,
+        empresaId,
       },
       transaction,
       lock: transaction.LOCK.UPDATE,
@@ -3920,12 +4075,20 @@ const actualizarItemOrden = async (req, res) => {
       Object.prototype.hasOwnProperty.call(req.body, "responsable");
 
     if (intentaCambiarResponsableItem) {
+      validarPermisoCambioAsignacionesOrden({
+        req,
+        body: req.body,
+        orden: item,
+        configuraciones: RESPONSABLE_ITEM_CONFIG,
+      });
+
       const responsableResuelto = await resolverResponsableDesdeBody(
         req.body,
         "responsable_id",
         "responsable",
         {
           obligatorio: Object.prototype.hasOwnProperty.call(req.body, "responsable_id"),
+          empresaId,
         }
       );
 
@@ -4006,7 +4169,7 @@ const actualizarItemOrden = async (req, res) => {
       payload.subtotal = calcularSubtotalItem(cantidadFinal, precioFinal);
     }
 
-    await item.update(payload, { transaction });
+    await item.update({ ...payload, empresaId }, { transaction });
 
     if (overrideGuardiaItem) {
       const payloadAuditoria = {};
@@ -4279,13 +4442,16 @@ const obtenerMaterialOrden = async (req, res) => {
 
 const registrarMaterialOrden = async (req, res) => {
   try {
+    const empresaId = obtenerEmpresaIdRequerida(req);
     await prepararColumnas();
 
     if (!tieneRol(req, ROLES_MATERIAL_RECUPERADO)) {
       return enviarErrorPermiso(res);
     }
 
-    const orden = await OrdenTrabajo.findByPk(req.params.id);
+    const orden = await OrdenTrabajo.findOne({
+      where: { id: req.params.id, empresaId },
+    });
 
     if (!orden) {
       return res.status(404).json({
@@ -4308,6 +4474,7 @@ const registrarMaterialOrden = async (req, res) => {
         where: {
           id: itemId,
           ordenId: orden.id,
+          empresaId,
         },
       });
 
@@ -4344,13 +4511,18 @@ const registrarMaterialOrden = async (req, res) => {
         v."anio",
         c."id" AS "cliente_id"
       FROM "ordenes_trabajo" o
-      LEFT JOIN "vehiculos" v ON v."id" = o."vehiculoId"
-      LEFT JOIN "clientes" c ON c."id" = v."clienteId"
+      LEFT JOIN "vehiculos" v
+        ON v."id" = o."vehiculoId"
+       AND v."empresaId" = o."empresaId"
+      LEFT JOIN "clientes" c
+        ON c."id" = v."clienteId"
+       AND c."empresaId" = o."empresaId"
       WHERE o."id" = :id
+        AND o."empresaId" = :empresaId
       LIMIT 1;
       `,
       {
-        replacements: { id: orden.id },
+        replacements: { id: orden.id, empresaId },
         type: QueryTypes.SELECT,
       }
     );
@@ -4365,29 +4537,11 @@ const registrarMaterialOrden = async (req, res) => {
         ? normalizarDecimal(req.body.valor_estimado, 0)
         : normalizarDecimal(pesoKg * precioEstimadoKg, 0);
     const usuario = usuarioActual(req);
-    let responsableMaterial = null;
-
-    if (limpiarTexto(req.body.responsable_id)) {
-      responsableMaterial = await resolverResponsableDesdeBody(
-        req.body,
-        "responsable_id",
-        "responsable",
-        { obligatorio: true }
-      );
-    } else if (limpiarTexto(req.body.responsable)) {
-      throw crearErrorHttp(
-        400,
-        "Debes seleccionar responsable_id desde usuarios activos para registrar material.",
-        { codigo: "RESPONSABLE_REQUERIDO" }
-      );
-    } else if (usuarioActualId(req)) {
-      responsableMaterial = {
-        id: usuarioActualId(req),
-        texto: usuario,
-        usuario: req.usuario || req.user || null,
-        legacy: false,
-      };
-    }
+    const responsableMaterial = await resolverResponsableMaterialDesdeBody({
+      req,
+      body: req.body,
+      empresaId,
+    });
 
     const eventoAuditoria = {
       tipo: "MATERIAL_RECUPERADO_REGISTRADO",
@@ -4400,10 +4554,11 @@ const registrarMaterialOrden = async (req, res) => {
     };
 
     const material = await MaterialRecuperado.create({
+      empresaId,
       ordenId: orden.id,
       itemId: itemId || null,
       clienteId: datos.cliente_id || null,
-      vehiculoId: datos.vehiculo_id || orden.vehiculoId || null,
+      vehiculoId: datos.vehiculo_id || null,
       fecha: fecha.toISOString().slice(0, 10),
       marca: limpiarTexto(datos.marca) || "SIN MARCA",
       modelo: limpiarTexto(datos.modelo) || "SIN MODELO",
@@ -5237,4 +5392,14 @@ module.exports = {
   registrarPago,
   cobrarYEntregar,
   validarOrdenListaParaEntregaDesdeFileService,
+  __pruebasAutorizacionAsignaciones: {
+    RESPONSABLES_ORDEN_CONFIG,
+    RESPONSABLES_CREACION_ORDEN_CONFIG,
+    RESPONSABLE_ITEM_CONFIG,
+    obtenerCamposAsignacionModificados,
+    validarPermisoCambioAsignacionesOrden,
+    buscarUsuarioActivoPorId,
+    resolverResponsableDesdeBody,
+    resolverResponsableMaterialDesdeBody,
+  },
 };

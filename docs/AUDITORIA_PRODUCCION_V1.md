@@ -19,12 +19,12 @@ Objetivo: preparar operacion real y reset controlado de datos demo sin borrar na
    El filesystem local sigue siendo temporal, pero `/uploads` ya no se publica. La descarga interna exige autenticación, empresa, permiso y un identificador de registro.
 
 5. **Ruta antigua `/api/files/upload-ecu`.**  
-   Existe ruta opcional con webhook externo hardcodeado y logs de archivo. Esta protegida por OWNER/ADMIN, pero conviene retirarla o aislarla si no se usa.
+   Responde `410 FLUJO_ARCHIVO_LEGACY_DESHABILITADO` antes de ejecutar Multer o el handler historico. No se debe reactivar mientras no tenga registro, empresa y orden tenant-safe. El componente antiguo `frontend/src/pages/FileService.jsx` aun referencia `http://localhost:3000/api/files/upload-ecu`; solo es alcanzable desde el tambien antiguo `frontend/src/pages/Dashboard.jsx`, que no esta montado por el `App.jsx` activo. Una integracion externa que todavia llame a esta ruta recibira 410 y ya no disparara el webhook historico.
 
 ## Hallazgos Medios
 
 - No hay rate limit real para login interno ni portal externo. Portal registra intentos fallidos, pero no bloquea.
-- `JWT_SECRET` y `PORTAL_JWT_SECRET` tienen fallback local. En produccion deben existir variables reales.
+- En desarrollo existen fallbacks locales en los middlewares. En produccion, `JWT_SECRET` y `PORTAL_JWT_SECRET` deben existir, ser distintos, tener al menos 32 bytes y no ser placeholders conocidos.
 - Descargas Portal Masters requieren token, pero las rutas guardadas en BD deberian validarse siempre contra directorio permitido o storage externo.
 - Finanzas tiene proteccion backend para valores OWNER/ADMIN, pero la ruta `/finanzas` tambien permite roles operativos para comprobantes. Conviene separar una pantalla "Comprobantes" de "Finanzas completa".
 - `App.jsx` y `FinanzasPage.jsx` estan grandes. Riesgo de mantenimiento, no de operacion inmediata.
@@ -68,6 +68,8 @@ Objetivo: preparar operacion real y reset controlado de datos demo sin borrar na
 ## File Service y Portal Masters
 
 - File Service interno mantiene MOD, post escritura, correcciones, responsables y nueva lectura.
+- Asignaciones de File Service solo pueden ser creadas o modificadas por OWNER, ADMIN o SUPERVISOR, siempre hacia usuarios activos de la misma empresa. Como medida fail-closed, TUNER y OPERADOR_ECU no pueden completar el alta directa de un File Service normal enviando responsables desde el cliente; temporalmente debe crearlo/asignarlo una jefatura hasta disponer de un endpoint de asignacion dedicado y auditado.
+- Las asignaciones de orden tambien quedan limitadas a OWNER, ADMIN y SUPERVISOR. RECEPCION y OPERADOR_ECU pueden conservar sus operaciones que no cambian responsables, pero no pueden completar desde el cliente un alta que exija responsable; temporalmente una jefatura debe crear/asignar la orden. Los roles tecnicos no pueden usar el PATCH general para autoasignarse ni obtener acceso a fotos, scanner u otros archivos privados.
 - Portal Masters separa login externo y admin interno.
 - Descarga MOD externa descuenta creditos solo una vez y bloquea si no hay saldo.
 - Nueva lectura requerida queda trazada en auditoria.
@@ -97,13 +99,30 @@ Riesgo Railway: filesystem local puede no ser persistente entre deploys o replic
 
 - Confirmar backup PostgreSQL Railway.
 - Confirmar backup manual de uploads locales si contienen evidencia util.
+- Confirmar, mediante evidencia operativa externa al repositorio, la rotacion o revocacion de todas las credenciales que hayan existido en el historial Git: acceso de base de datos, firmas JWT y credenciales del proveedor de archivos. `.gitignore` no protege secretos ya versionados y no reemplaza esta rotacion.
 - Para una base sin OWNER, habilitar temporalmente `OWNER_BOOTSTRAP_ENABLED`, definir `OWNER_INITIAL_USERNAME` y una `OWNER_INITIAL_PASSWORD` fuerte; retirar el opt-in después.
-- Confirmar `JWT_SECRET` y `PORTAL_JWT_SECRET` fuertes en Railway.
+- Confirmar `JWT_SECRET` y `PORTAL_JWT_SECRET` aleatorios, distintos y de al menos 32 bytes en Railway. Los marcadores de `.env.example` son invalidos deliberadamente.
 - Confirmar `FRONTEND_URL=https://gmtchtune.com`.
 - Confirmar `FRONTEND_URLS=https://gmtchtune.com,https://www.gmtchtune.com`.
 - Confirmar `VITE_API_URL=https://api.gmtchtune.com/api` en frontend.
 - Ejecutar smoke test con token OWNER.
 - Revisar que Portal Masters real tenga cuentas/usuarios que se quieran conservar.
+
+## Rotacion Operativa del OWNER Existente
+
+El bootstrap no cambia la contrasena de un OWNER existente. La rotacion debe hacerse en una ventana de mantenimiento mediante el flujo interno ya disponible:
+
+Este procedimiento es aceptable solamente mientras Gmtch sea el unico tenant operativo. El endpoint actual de usuarios busca por `id` global y no impone la misma politica de fortaleza del bootstrap; antes de confirmar el cambio se debe verificar manualmente que el `id` pertenece al OWNER Gmtch y que la nueva contrasena cumple 16-72 bytes, al menos tres categorias y no contiene el username. No usar este procedimiento para administrar un segundo tenant hasta que el endpoint quede tenant-safe.
+
+1. Ingresar con un OWNER autorizado y abrir `/usuarios`.
+2. Identificar el OWNER existente por `id` y `username`; no crear un segundo OWNER para reemplazarlo.
+3. Generar una contrasena unica en un gestor de contrasenas. No copiarla a tickets, chats, logs, documentacion ni variables de bootstrap.
+4. Usar la accion **Cambiar contrasena** de `/usuarios`, que envia `PATCH /api/usuarios/:id` con el campo `password`. La ruta exige autenticacion y rol OWNER; el modelo almacena el hash.
+5. Cerrar la sesion usada para la operacion y comprobar el nuevo acceso en una sesion privada antes de cerrar la ventana de mantenimiento.
+6. Mantener `OWNER_BOOTSTRAP_ENABLED=false` y vaciar `OWNER_INITIAL_USERNAME` y `OWNER_INITIAL_PASSWORD` despues de comprobar el acceso.
+7. Si existe sospecha de una sesion ya comprometida, rotar tambien ambos secretos JWT en la misma ventana. Esto invalida los tokens emitidos anteriormente y obliga a todos los usuarios internos y Portal a volver a iniciar sesion.
+
+Limitacion conocida: el cambio de contrasena no revoca por si solo los JWT ya emitidos. Hasta implementar revocacion de sesiones, la rotacion de secretos JWT es el mecanismo operativo para invalidarlos globalmente.
 
 ## Tablas a Limpiar en Reset Controlado
 
@@ -156,6 +175,6 @@ Portal Masters, solo si eran pruebas:
 2. Configurar rate limit para login interno y portal.
 3. Migrar uploads a R2/S3 con descargas autenticadas.
 4. Separar UI de Comprobantes operativos de Finanzas completa.
-5. Retirar o deshabilitar `/api/files/upload-ecu` si no se usa.
+5. Reemplazar cualquier consumidor externo de `/api/files/upload-ecu`; la ruta permanece deshabilitada con 410 hasta disponer de un flujo tenant-safe.
 6. Refactor gradual de `App.jsx` y `FinanzasPage.jsx`.
 7. Implementar Web Push real solo despues de estabilizar operacion.

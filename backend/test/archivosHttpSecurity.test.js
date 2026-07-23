@@ -26,6 +26,39 @@ const {
   bloquearUploadsPublicos,
 } = require("../src/middleware/bloquearUploadsPublicos");
 
+const rutaMulter = require.resolve("multer");
+const multerReal = require(rutaMulter);
+const multerSimulado = () => ({
+  single: () => (_req, _res, next) => next(),
+});
+multerSimulado.diskStorage = (configuracion) => configuracion;
+
+require.cache[rutaMulter].exports = multerSimulado;
+let fileRoutes;
+try {
+  fileRoutes = require("../src/routes/fileRoutes");
+} finally {
+  require.cache[rutaMulter].exports = multerReal;
+}
+
+const capaLegacyPosterior = fileRoutes.stack.find(
+  (capa) =>
+    capa.route?.path === "/upload-ecu" &&
+    capa.route.methods.post &&
+    !capa.route.methods._all
+);
+assert.ok(capaLegacyPosterior, "debe existir el handler POST legacy posterior");
+
+const handlerLegacyPosterior =
+  capaLegacyPosterior.route.stack[capaLegacyPosterior.route.stack.length - 1];
+const handleLegacyOriginal = handlerLegacyPosterior.handle;
+let handlerLegacyPosteriorEjecutado = false;
+
+handlerLegacyPosterior.handle = (_req, res) => {
+  handlerLegacyPosteriorEjecutado = true;
+  return res.status(500).json({ error: "HANDLER_LEGACY_EJECUTADO" });
+};
+
 const app = express();
 app.use(bloquearUploadsPublicos);
 app.get(
@@ -33,6 +66,7 @@ app.get(
   autenticar,
   (_req, res) => res.sendStatus(204)
 );
+app.use("/api/files", fileRoutes);
 app.use((_req, res) => res.status(404).json({ error: "Ruta no encontrada" }));
 
 let servidor;
@@ -48,6 +82,7 @@ before(async () => {
 });
 
 after(async () => {
+  handlerLegacyPosterior.handle = handleLegacyOriginal;
   if (!servidor) return;
   await new Promise((resolve, reject) =>
     servidor.close((error) => (error ? reject(error) : resolve()))
@@ -71,6 +106,23 @@ describe("limite HTTP de archivos privados", () => {
     );
 
     assert.equal(response.status, 401);
+  });
+
+  test("la carga ECU legacy responde 410 sin ejecutar el handler posterior", async () => {
+    handlerLegacyPosteriorEjecutado = false;
+
+    const response = await fetch(`${origen}/api/files/upload-ecu`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ marca: "Prueba" }),
+    });
+    const payload = await response.json();
+
+    assert.equal(response.status, 410);
+    assert.equal(payload.error, "FLUJO_ARCHIVO_LEGACY_DESHABILITADO");
+    assert.equal(handlerLegacyPosteriorEjecutado, false);
   });
 
   test("server.js monta el bloqueo y no publica express.static en /uploads", () => {

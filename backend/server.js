@@ -14,6 +14,9 @@ const {
 const {
   bloquearUploadsPublicos,
 } = require("./src/middleware/bloquearUploadsPublicos");
+const {
+  validarSecretosProduccion,
+} = require("./src/services/secretosProduccionService");
 
 dotenv.config();
 
@@ -23,26 +26,7 @@ console.log("SERVER VERSION: GARAGE-FILA-PAGOS-VEHICULOS-DIRECT-V6-2026-06-22");
 // NODE_ENV=production, JWT_SECRET, PORTAL_JWT_SECRET, FRONTEND_URL,
 // FRONTEND_URLS, ENABLE_WEB_PUSH=false, ENABLE_INTERNAL_AUTOMATIONS=false,
 // VAPID_SUBJECT=mailto:contacto@gmtchtune.com, PORTAL_UPLOAD_MAX_MB=50.
-const validarSecretosProduccion = () => {
-  if (process.env.NODE_ENV !== "production") return;
-
-  const jwtSecret = String(process.env.JWT_SECRET || "").trim();
-  const portalJwtSecret = String(process.env.PORTAL_JWT_SECRET || "").trim();
-
-  if (!jwtSecret) {
-    throw new Error("JWT_SECRET es obligatorio en produccion.");
-  }
-
-  if (!portalJwtSecret) {
-    throw new Error("PORTAL_JWT_SECRET es obligatorio en produccion.");
-  }
-
-  if (jwtSecret === portalJwtSecret) {
-    throw new Error("JWT_SECRET y PORTAL_JWT_SECRET deben ser distintos en produccion.");
-  }
-};
-
-validarSecretosProduccion();
+validarSecretosProduccion(process.env);
 
 const app = express();
 app.set("trust proxy", 1);

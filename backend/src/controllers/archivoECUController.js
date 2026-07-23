@@ -96,17 +96,71 @@ const crearErrorHttp = (statusCode, message, extra = {}) => {
   return error;
 };
 
+const ROLES_GESTION_ASIGNACIONES = new Set(["OWNER", "ADMIN", "SUPERVISOR"]);
+const RESPONSABLES_ARCHIVO_CONFIG = [
+  ["tuner_asignado_a_id", "tuner_asignado_a"],
+  ["operador_ecu_asignado_a_id", "operador_ecu_asignado_a"],
+  ["slave_asignado_a_id", "slave_asignado_a"],
+];
+
+const obtenerCamposAsignacionModificados = (
+  body = {},
+  recurso = {},
+  configuraciones = RESPONSABLES_ARCHIVO_CONFIG
+) => {
+  const campos = [];
+
+  for (const [campoId, campoTexto] of configuraciones) {
+    const cambiaId =
+      Object.prototype.hasOwnProperty.call(body, campoId) &&
+      limpiarTexto(body[campoId]) !== limpiarTexto(recurso?.[campoId]);
+    const cambiaTexto =
+      Object.prototype.hasOwnProperty.call(body, campoTexto) &&
+      limpiarTexto(body[campoTexto]) !== limpiarTexto(recurso?.[campoTexto]);
+
+    if (cambiaId || cambiaTexto) campos.push(campoId);
+  }
+
+  return [...new Set(campos)];
+};
+
+const validarPermisoCambioAsignacionesArchivo = ({
+  req,
+  body,
+  archivo,
+  configuraciones = RESPONSABLES_ARCHIVO_CONFIG,
+}) => {
+  const campos = obtenerCamposAsignacionModificados(
+    body,
+    archivo,
+    configuraciones
+  );
+
+  if (campos.length && !ROLES_GESTION_ASIGNACIONES.has(rolActual(req))) {
+    throw crearErrorHttp(
+      403,
+      "Solo jefatura puede asignar o cambiar responsables de File Service.",
+      {
+        codigo: "ASIGNACION_RESPONSABLE_NO_AUTORIZADA",
+        campos,
+      }
+    );
+  }
+
+  return campos;
+};
+
 const buscarUsuarioActivoPorId = async (usuarioId, empresaId) => {
   const id = limpiarTexto(usuarioId);
   const empresa = limpiarTexto(empresaId);
   if (!id || !empresa) return null;
 
   const usuario = await Usuario.findOne({
-    where: { id, empresaId: empresa },
+    where: { id, empresaId: empresa, activo: true },
     attributes: ["id", "username", "nombre", "rol", "activo"],
   });
 
-  if (!usuario || usuario.activo === false) {
+  if (!usuario) {
     throw crearErrorHttp(400, "Responsable no existe o esta inactivo.", {
       codigo: "RESPONSABLE_INVALIDO",
     });
@@ -222,6 +276,13 @@ const responderErrorResponsable = (res, error) => {
 
   if (["RESPONSABLE_INVALIDO", "RESPONSABLE_REQUERIDO"].includes(error?.codigo)) {
     return res.status(error.statusCode || 400).json({
+      error: error.codigo,
+      message: error.message,
+    });
+  }
+
+  if (error?.codigo && error?.statusCode) {
+    return res.status(error.statusCode).json({
       error: error.codigo,
       message: error.message,
     });
@@ -1618,6 +1679,12 @@ const crearArchivoECU = async (req, res) => {
         error: "Orden no encontrada",
       });
     }
+
+    validarPermisoCambioAsignacionesArchivo({
+      req,
+      body: req.body,
+      archivo: {},
+    });
 
     const estadoOrden = limpiarTexto(orden.estado).toUpperCase();
     if (
@@ -3551,6 +3618,14 @@ const actualizarArchivoECU = async (req, res) => {
     const overridesGuardia = [];
 
     const payload = {};
+    const responsablesIdConfig = RESPONSABLES_ARCHIVO_CONFIG;
+
+    validarPermisoCambioAsignacionesArchivo({
+      req,
+      body: req.body,
+      archivo,
+      configuraciones: responsablesIdConfig,
+    });
 
     const camposTexto = [
       "estado",
@@ -3665,12 +3740,6 @@ const actualizarArchivoECU = async (req, res) => {
         message: "Debes justificar el override de guardia.",
       });
     }
-
-    const responsablesIdConfig = [
-      ["tuner_asignado_a_id", "tuner_asignado_a"],
-      ["operador_ecu_asignado_a_id", "operador_ecu_asignado_a"],
-      ["slave_asignado_a_id", "slave_asignado_a"],
-    ];
 
     for (const [campoId, campoTexto] of responsablesIdConfig) {
       if (!Object.prototype.hasOwnProperty.call(req.body, campoId)) continue;
@@ -4192,4 +4261,10 @@ module.exports = {
   eliminarArchivoECU,
   prepararColumnasArchivoECU: prepararColumnas,
   calcularProcessGuardArchivo,
+  __pruebasAutorizacionAsignaciones: {
+    RESPONSABLES_ARCHIVO_CONFIG,
+    obtenerCamposAsignacionModificados,
+    validarPermisoCambioAsignacionesArchivo,
+    buscarUsuarioActivoPorId,
+  },
 };

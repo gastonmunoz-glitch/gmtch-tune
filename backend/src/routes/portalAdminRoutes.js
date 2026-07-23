@@ -2,6 +2,11 @@ const express = require("express");
 const multer = require("multer");
 const path = require("path");
 const fs = require("fs");
+const { PortalFileService } = require("../models");
+const {
+  generarNombreFisicoPortal,
+  obtenerExtensionPermitida,
+} = require("../utils/portalUploadSeguro");
 
 const {
   crearCuenta,
@@ -38,29 +43,12 @@ const PORTAL_UPLOAD_MAX_BYTES =
     : 50) *
   1024 *
   1024;
-const EXTENSIONES_ECU_PERMITIDAS = new Set([
-  ".bin",
-  ".ori",
-  ".mod",
-  ".hex",
-  ".frf",
-  ".sgo",
-  ".zip",
-  ".rar",
-  ".7z",
-]);
-
 if (!fs.existsSync(portalUploadsDir)) {
   fs.mkdirSync(portalUploadsDir, { recursive: true });
 }
 
-const nombreSeguro = (nombre) => path.basename(String(nombre || "archivo"));
-
 const validarArchivoECU = (req, file, cb) => {
-  const original = nombreSeguro(file.originalname);
-  const ext = path.extname(original).toLowerCase();
-
-  if (!EXTENSIONES_ECU_PERMITIDAS.has(ext)) {
+  if (!obtenerExtensionPermitida(file.originalname)) {
     return cb(new Error("Tipo de archivo no permitido para File Service"));
   }
 
@@ -72,14 +60,15 @@ const storage = multer.diskStorage({
     cb(null, portalUploadsDir);
   },
   filename: function (req, file, cb) {
-    const original = nombreSeguro(file.originalname);
-    const ext = path.extname(original || "");
-    const base = path
-      .basename(original || "archivo", ext)
-      .replace(/[^a-zA-Z0-9-_]/g, "_")
-      .slice(0, 50);
-
-    cb(null, `${Date.now()}-${base}${ext}`);
+    try {
+      const nombreFisico = generarNombreFisicoPortal({
+        cuentaId: req.portalUploadCuentaId,
+        nombreOriginal: file.originalname,
+      });
+      return cb(null, nombreFisico);
+    } catch (error) {
+      return cb(error);
+    }
   },
 });
 
@@ -102,6 +91,25 @@ const manejarUploadPortal = (campo) => (req, res, next) => {
 
     return res.status(400).json({ error: mensaje });
   });
+};
+
+const cargarCuentaUploadPortalAdmin = async (req, res, next) => {
+  try {
+    const archivo = await PortalFileService.findByPk(req.params.id, {
+      attributes: ["id", "cuentaId"],
+    });
+
+    if (!archivo?.cuentaId) {
+      return res.status(404).json({
+        error: "Solicitud portal no encontrada",
+      });
+    }
+
+    req.portalUploadCuentaId = archivo.cuentaId;
+    return next();
+  } catch (error) {
+    return next(error);
+  }
 };
 
 router.get("/auditoria", listarAuditoria);
@@ -128,6 +136,11 @@ router.get("/files/:id/download-nueva-lectura", descargarNuevaLecturaAdmin);
 router.get("/files/:id", obtenerFileAdmin);
 router.patch("/files/:id", actualizarFileAdmin);
 router.post("/files/:id/solicitar-nueva-lectura", solicitarNuevaLecturaAdmin);
-router.post("/files/:id/mod", manejarUploadPortal("archivo"), subirModAdmin);
+router.post(
+  "/files/:id/mod",
+  cargarCuentaUploadPortalAdmin,
+  manejarUploadPortal("archivo"),
+  subirModAdmin
+);
 
 module.exports = router;

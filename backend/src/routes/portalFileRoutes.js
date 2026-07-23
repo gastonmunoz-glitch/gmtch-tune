@@ -2,6 +2,10 @@ const express = require("express");
 const multer = require("multer");
 const path = require("path");
 const fs = require("fs");
+const {
+  generarNombreFisicoPortal,
+  obtenerExtensionPermitida,
+} = require("../utils/portalUploadSeguro");
 
 const {
   obtenerCreditos,
@@ -24,29 +28,12 @@ const PORTAL_UPLOAD_MAX_BYTES =
     : 50) *
   1024 *
   1024;
-const EXTENSIONES_ECU_PERMITIDAS = new Set([
-  ".bin",
-  ".ori",
-  ".mod",
-  ".hex",
-  ".frf",
-  ".sgo",
-  ".zip",
-  ".rar",
-  ".7z",
-]);
-
 if (!fs.existsSync(portalUploadsDir)) {
   fs.mkdirSync(portalUploadsDir, { recursive: true });
 }
 
-const nombreSeguro = (nombre) => path.basename(String(nombre || "archivo"));
-
 const validarArchivoECU = (req, file, cb) => {
-  const original = nombreSeguro(file.originalname);
-  const ext = path.extname(original).toLowerCase();
-
-  if (!EXTENSIONES_ECU_PERMITIDAS.has(ext)) {
+  if (!obtenerExtensionPermitida(file.originalname)) {
     return cb(new Error("Tipo de archivo no permitido para File Service"));
   }
 
@@ -58,14 +45,15 @@ const storage = multer.diskStorage({
     cb(null, portalUploadsDir);
   },
   filename: function (req, file, cb) {
-    const original = nombreSeguro(file.originalname);
-    const ext = path.extname(original || "");
-    const base = path
-      .basename(original || "archivo", ext)
-      .replace(/[^a-zA-Z0-9-_]/g, "_")
-      .slice(0, 50);
-
-    cb(null, `${Date.now()}-${base}${ext}`);
+    try {
+      const nombreFisico = generarNombreFisicoPortal({
+        cuentaId: req.portal?.cuenta?.id,
+        nombreOriginal: file.originalname,
+      });
+      return cb(null, nombreFisico);
+    } catch (error) {
+      return cb(error);
+    }
   },
 });
 
