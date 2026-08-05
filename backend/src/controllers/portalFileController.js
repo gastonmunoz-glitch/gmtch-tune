@@ -9,11 +9,22 @@ const {
 const { registrarEventoPortal } = require("./portalAuthController");
 const { crearNotificacionesInternas } = require("./notificacionController");
 const { notificarN8nPortal } = require("../services/portalNotificacionService");
+const {
+  CAMPOS_SOLICITUD_PORTAL,
+  validarSolicitudPortal,
+} = require("../utils/portalFileSolicitud");
 
 const ESTADOS_DESCARGABLES = ["MOD_LISTO", "CORREGIDO", "ENTREGADO"];
 const ROLES_NOTIFICACION_PORTAL = ["OWNER", "ADMIN", "OPERADOR_ECU", "TUNER"];
-const PORTAL_UPLOADS_DIR = path.resolve(__dirname, "..", "portal_uploads");
+const portalUploadsDirPruebas =
+  process.env.NODE_ENV === "test"
+    ? String(process.env.PORTAL_UPLOAD_TEST_DIR || "").trim()
+    : "";
+const PORTAL_UPLOADS_DIR = portalUploadsDirPruebas
+  ? path.resolve(portalUploadsDirPruebas)
+  : path.resolve(__dirname, "..", "portal_uploads");
 const FRONTEND_URL = String(process.env.FRONTEND_URL || "http://localhost:5173").replace(/\/$/, "");
+const CREDITOS_REQUERIDOS_POR_ARCHIVO = 1;
 let columnasNuevaLecturaPreparadas = false;
 
 const limpiarTexto = (valor) => {
@@ -39,6 +50,8 @@ const mensajeErrorServidor = (error, fallback = "Error interno del servidor") =>
     : error.message || fallback;
 
 const responderError = (res, error, fallback) => {
+  if (res.headersSent) return res;
+
   const status = error.status || error.statusCode || 500;
   return res.status(status).json({
     error: status >= 500 ? mensajeErrorServidor(error, fallback) : error.message,
@@ -167,6 +180,35 @@ const archivoPortalExiste = (ruta) => {
   return Boolean(rutaSegura && fs.existsSync(rutaSegura));
 };
 
+const eliminarUploadPortalNoPersistido = async (archivo, requestId) => {
+  const rutaSegura = resolverRutaPortalSegura(archivo?.path);
+  if (!rutaSegura) return;
+
+  try {
+    await fs.promises.unlink(rutaSegura);
+  } catch (error) {
+    if (error?.code === "ENOENT") return;
+    console.warn("PORTAL_FILE_UPLOAD_CLEANUP_FAILED", {
+      request_id: requestId || null,
+      error_code: error?.code || error?.name || "cleanup_failed",
+    });
+  }
+};
+
+const responderErrorCreacionPortal = (res, req, error) => {
+  if (res.headersSent) return res;
+
+  const status = error.status || error.statusCode || 500;
+  const esErrorServidor = status >= 500;
+  return res.status(status).json({
+    error: esErrorServidor ? "upload_failed" : error.code || "invalid_request",
+    message: esErrorServidor
+      ? "No se pudo crear la solicitud. Intenta nuevamente."
+      : error.message || "La solicitud no es v\u00e1lida.",
+    request_id: req.portalUploadRequestId || null,
+  });
+};
+
 const calcularPuedeDescargar = (archivo, cuenta) => {
   const estado = String(archivo.estado || "").toUpperCase();
   const saldo = normalizarMonto(cuenta?.saldo_creditos, 0);
@@ -262,46 +304,9 @@ const obtenerPortalFiles = async (req, res) => {
   }
 };
 
-const crearPortalFile = async (req, res) => {
-  try {
-    await prepararColumnasNuevaLectura();
-
-    if (!req.file) {
-      return res.status(400).json({
-        error: "Debes adjuntar el archivo original",
-      });
-    }
-
-    const tipoServicio = limpiarTexto(req.body.tipo_servicio);
-
-    if (!tipoServicio) {
-      return res.status(400).json({
-        error: "El tipo de servicio es obligatorio",
-      });
-    }
-
-    const archivo = await PortalFileService.create({
-      cuentaId: req.portal.cuenta.id,
-      usuarioId: req.portal.usuario.id,
-      estado: "RECIBIDO",
-      tipo_servicio: tipoServicio,
-      marca_vehiculo: limpiarTexto(req.body.marca_vehiculo),
-      modelo_vehiculo: limpiarTexto(req.body.modelo_vehiculo),
-      anio_vehiculo: limpiarTexto(req.body.anio_vehiculo),
-      ecu_info: limpiarTexto(req.body.ecu_info),
-      observaciones_cliente: limpiarTexto(req.body.observaciones_cliente),
-      archivo_original: req.file.path,
-      nombre_original: req.file.originalname || req.file.filename,
-      creditos_requeridos: normalizarMonto(req.body.creditos_requeridos, 1),
-      fecha_subida: new Date(),
-    });
-
-    res.status(201).json({
-      mensaje: "Archivo recibido correctamente",
-      archivo: mapearArchivoPortal(archivo, req.portal.cuenta),
-    });
-
-    await registrarEventoPortal({
+const completarTrazabilidadCreacionPortal = async ({ req, archivo }) => {
+  const resultados = await Promise.allSettled([
+    registrarEventoPortal({
       req,
       cuentaId: req.portal.cuenta.id,
       usuarioId: req.portal.usuario.id,
@@ -314,16 +319,14 @@ const crearPortalFile = async (req, res) => {
         nombre_original: archivo.nombre_original,
       },
       creado_por: req.portal.usuario.email,
-    });
-
-    await crearNotificacionPortalInterna({
+    }),
+    crearNotificacionPortalInterna({
       tipo: "PORTAL_FILE_NUEVO",
       titulo: "Nuevo archivo Portal File Service",
       mensaje: `Nuevo archivo subido por ${req.portal.usuario.email} para ${archivo.tipo_servicio}.`,
       archivo,
-    });
-
-    await notificarN8nPortal(
+    }),
+    notificarN8nPortal(
       "PORTAL_ARCHIVO_NUEVO",
       payloadN8nArchivoPortal({
         evento: "PORTAL_ARCHIVO_NUEVO",
@@ -331,10 +334,119 @@ const crearPortalFile = async (req, res) => {
         cuenta: req.portal.cuenta,
         usuario: req.portal.usuario,
       })
+    ),
+  ]);
+
+  resultados.forEach((resultado, indice) => {
+    if (resultado.status !== "rejected") return;
+    console.warn("PORTAL_FILE_POST_CREATE_FAILED", {
+      request_id: req.portalUploadRequestId || null,
+      portal_file_id: archivo.id,
+      operation_index: indice,
+      error_code:
+        resultado.reason?.code ||
+        resultado.reason?.name ||
+        "post_create_failed",
+    });
+  });
+};
+
+const crearPortalFile = async (req, res) => {
+  let archivoPersistido = null;
+
+  try {
+    if (!req.file) {
+      return res.status(400).json({
+        error: "missing_file",
+        message: "Debes adjuntar el archivo original.",
+        request_id: req.portalUploadRequestId || null,
+      });
+    }
+
+    const validacion = validarSolicitudPortal(req.body);
+    if (!validacion.valido) {
+      await eliminarUploadPortalNoPersistido(
+        req.file,
+        req.portalUploadRequestId
+      );
+      console.warn("PORTAL_FILE_UPLOAD_VALIDATION_REJECTED", {
+        request_id: req.portalUploadRequestId || null,
+        cuenta_id: req.portal?.cuenta?.id || null,
+        usuario_id: req.portal?.usuario?.id || null,
+        error_code: validacion.code,
+        field_names: Object.keys(req.body || {})
+          .slice(0, 20)
+          .map((campo) =>
+            CAMPOS_SOLICITUD_PORTAL.includes(campo)
+              ? campo
+              : "unexpected_field"
+          )
+          .sort(),
+      });
+      return res.status(validacion.status).json({
+        error: validacion.code,
+        message: validacion.message,
+        request_id: req.portalUploadRequestId || null,
+      });
+    }
+
+    const nombreOriginal = limpiarTexto(
+      req.file.originalname || req.file.filename
     );
+    if (!nombreOriginal || nombreOriginal.length > 255) {
+      await eliminarUploadPortalNoPersistido(
+        req.file,
+        req.portalUploadRequestId
+      );
+      return res.status(400).json({
+        error: "invalid_file_name",
+        message: "El nombre del archivo no es v\u00e1lido.",
+        request_id: req.portalUploadRequestId || null,
+      });
+    }
+
+    await prepararColumnasNuevaLectura();
+
+    archivoPersistido = await PortalFileService.create({
+      cuentaId: req.portal.cuenta.id,
+      usuarioId: req.portal.usuario.id,
+      estado: "RECIBIDO",
+      ...validacion.payload,
+      archivo_original: req.file.path,
+      nombre_original: nombreOriginal,
+      creditos_requeridos: CREDITOS_REQUERIDOS_POR_ARCHIVO,
+      fecha_subida: new Date(),
+    });
+
+    console.info("PORTAL_FILE_UPLOAD_CREATED", {
+      request_id: req.portalUploadRequestId || null,
+      cuenta_id: req.portal.cuenta.id,
+      usuario_id: req.portal.usuario.id,
+      portal_file_id: archivoPersistido.id,
+      file_size_bytes: Number(req.file.size) || null,
+    });
+
+    await completarTrazabilidadCreacionPortal({
+      req,
+      archivo: archivoPersistido,
+    });
+
+    return res.status(201).json({
+      mensaje: "Archivo recibido correctamente",
+      archivo: mapearArchivoPortal(archivoPersistido, req.portal.cuenta),
+    });
   } catch (error) {
-    console.error("ERROR CREANDO PORTAL FILE:", error);
-    responderError(res, error);
+    if (!archivoPersistido) {
+      await eliminarUploadPortalNoPersistido(
+        req.file,
+        req.portalUploadRequestId
+      );
+    }
+    console.error("ERROR CREANDO PORTAL FILE:", {
+      request_id: req.portalUploadRequestId || null,
+      error_code: error?.code || error?.name || "upload_failed",
+    });
+    return responderErrorCreacionPortal(res, req, error);
   }
 };
 
@@ -426,14 +538,18 @@ const solicitarCorreccionPortal = async (req, res) => {
 };
 
 const subirNuevaLecturaPortal = async (req, res) => {
-  try {
-    await prepararColumnasNuevaLectura();
+  let nuevaLecturaPersistida = false;
 
+  try {
     if (!req.file) {
       return res.status(400).json({
-        error: "Debes adjuntar el archivo de nueva lectura",
+        error: "missing_file",
+        message: "Debes adjuntar el archivo de nueva lectura.",
+        request_id: req.portalUploadRequestId || null,
       });
     }
+
+    await prepararColumnasNuevaLectura();
 
     const archivo = await PortalFileService.findOne({
       where: {
@@ -443,14 +559,26 @@ const subirNuevaLecturaPortal = async (req, res) => {
     });
 
     if (!archivo) {
+      await eliminarUploadPortalNoPersistido(
+        req.file,
+        req.portalUploadRequestId
+      );
       return res.status(404).json({
-        error: "Archivo no encontrado",
+        error: "file_not_found",
+        message: "Archivo no encontrado.",
+        request_id: req.portalUploadRequestId || null,
       });
     }
 
     if (String(archivo.estado || "").toUpperCase() !== "REQUIERE_NUEVA_LECTURA") {
+      await eliminarUploadPortalNoPersistido(
+        req.file,
+        req.portalUploadRequestId
+      );
       return res.status(400).json({
-        error: "Esta solicitud no tiene una nueva lectura pendiente",
+        error: "new_reading_not_requested",
+        message: "Esta solicitud no tiene una nueva lectura pendiente.",
+        request_id: req.portalUploadRequestId || null,
       });
     }
 
@@ -485,6 +613,7 @@ const subirNuevaLecturaPortal = async (req, res) => {
       fecha_mod_listo: null,
       correccion_solicitada: false,
     });
+    nuevaLecturaPersistida = true;
 
     await registrarEventoPortal({
       req,
@@ -512,8 +641,17 @@ const subirNuevaLecturaPortal = async (req, res) => {
       archivo: mapearArchivoPortal(archivo, req.portal.cuenta),
     });
   } catch (error) {
-    console.error("ERROR SUBIENDO NUEVA LECTURA PORTAL:", error);
-    responderError(res, error);
+    if (!nuevaLecturaPersistida) {
+      await eliminarUploadPortalNoPersistido(
+        req.file,
+        req.portalUploadRequestId
+      );
+    }
+    console.error("ERROR SUBIENDO NUEVA LECTURA PORTAL:", {
+      request_id: req.portalUploadRequestId || null,
+      error_code: error?.code || error?.name || "upload_failed",
+    });
+    return responderError(res, error);
   }
 };
 

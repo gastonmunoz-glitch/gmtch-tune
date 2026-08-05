@@ -18,13 +18,29 @@ const leerError = async (response) => {
   try {
     if (contentType.includes("application/json")) {
       const data = await response.json();
-      return data?.error || data?.mensaje || `Error HTTP ${response.status}`;
+      return {
+        code: data?.error || data?.code || `http_${response.status}`,
+        message:
+          data?.message ||
+          data?.mensaje ||
+          data?.error ||
+          `Error HTTP ${response.status}`,
+        payload: data,
+      };
     }
 
     const texto = await response.text();
-    return texto || `Error HTTP ${response.status}`;
+    return {
+      code: `http_${response.status}`,
+      message: texto || `Error HTTP ${response.status}`,
+      payload: null,
+    };
   } catch {
-    return `Error HTTP ${response.status}`;
+    return {
+      code: `http_${response.status}`,
+      message: `Error HTTP ${response.status}`,
+      payload: null,
+    };
   }
 };
 
@@ -55,14 +71,25 @@ const requestPortal = async (
     headers["Content-Type"] = "application/json";
   }
 
-  const response = await fetch(`${API_BASE}${path}`, {
-    method,
-    headers,
-    body: body ? (esFormData ? body : JSON.stringify(body)) : undefined,
-  });
+  let response;
+
+  try {
+    response = await fetch(`${API_BASE}${path}`, {
+      method,
+      headers,
+      body: body ? (esFormData ? body : JSON.stringify(body)) : undefined,
+    });
+  } catch (cause) {
+    const error = new Error(
+      "No se pudo conectar con el servidor. Revisa tu conexi\u00f3n e intenta nuevamente."
+    );
+    error.code = "network_error";
+    error.cause = cause;
+    throw error;
+  }
 
   if (!response.ok) {
-    const mensaje = await leerError(response);
+    const detalle = await leerError(response);
 
     if (response.status === 401 && tokenType === "portal") {
       localStorage.removeItem("portalToken");
@@ -70,8 +97,10 @@ const requestPortal = async (
       localStorage.removeItem("portalCuenta");
     }
 
-    const error = new Error(mensaje);
+    const error = new Error(detalle.message);
     error.status = response.status;
+    error.code = detalle.code;
+    error.payload = detalle.payload;
     throw error;
   }
 

@@ -16,6 +16,27 @@ const servicios = [
   "Otro",
 ];
 
+const extensionesPermitidas = [
+  ".bin",
+  ".ori",
+  ".mod",
+  ".hex",
+  ".frf",
+  ".sgo",
+  ".zip",
+  ".rar",
+  ".7z",
+];
+const portalUploadMaxMbConfigurado = Number(
+  import.meta.env.VITE_PORTAL_UPLOAD_MAX_MB || 50
+);
+const portalUploadMaxMb =
+  Number.isFinite(portalUploadMaxMbConfigurado) &&
+  portalUploadMaxMbConfigurado > 0
+    ? portalUploadMaxMbConfigurado
+    : 50;
+const portalUploadMaxBytes = portalUploadMaxMb * 1024 * 1024;
+
 const inputClass =
   "mt-2 w-full border border-slate-700 bg-black px-4 py-3 text-sm font-bold text-white outline-none focus:border-blue-500";
 
@@ -37,17 +58,42 @@ function PortalNuevoArchivoPage() {
     setForm((actual) => ({ ...actual, [campo]: valor }));
   };
 
+  const validarArchivo = (archivoSeleccionado) => {
+    if (!archivoSeleccionado) return "Debes adjuntar el archivo original.";
+
+    const nombre = String(archivoSeleccionado.name || "").toLowerCase();
+    const extensionValida = extensionesPermitidas.some((extension) =>
+      nombre.endsWith(extension)
+    );
+
+    if (!extensionValida) {
+      return "El tipo de archivo no est\u00e1 permitido. Usa BIN, ORI, MOD, HEX, FRF, SGO, ZIP, RAR o 7Z.";
+    }
+
+    if (archivoSeleccionado.size > portalUploadMaxBytes) {
+      return `El archivo supera el l\u00edmite de ${portalUploadMaxMb} MB.`;
+    }
+
+    return "";
+  };
+
   const handleSubmit = async (event) => {
     event.preventDefault();
     setError("");
 
-    if (!archivo) {
-      setError("Debes adjuntar el archivo original.");
+    const errorArchivo = validarArchivo(archivo);
+    if (errorArchivo) {
+      setError(errorArchivo);
       return;
     }
 
     if (!form.tipo_servicio) {
       setError("Debes seleccionar un tipo de servicio.");
+      return;
+    }
+
+    if (!form.marca_vehiculo.trim()) {
+      setError("Debes indicar la marca del veh\u00edculo.");
       return;
     }
 
@@ -105,7 +151,13 @@ function PortalNuevoArchivoPage() {
             </span>
             <input
               type="file"
-              onChange={(event) => setArchivo(event.target.files?.[0] || null)}
+              name="archivo"
+              accept={extensionesPermitidas.join(",")}
+              onChange={(event) => {
+                const archivoSeleccionado = event.target.files?.[0] || null;
+                setArchivo(archivoSeleccionado);
+                setError(validarArchivo(archivoSeleccionado));
+              }}
               className={inputClass}
             />
           </label>
@@ -115,6 +167,7 @@ function PortalNuevoArchivoPage() {
               Tipo de servicio
             </span>
             <select
+              name="tipo_servicio"
               value={form.tipo_servicio}
               onChange={(event) => actualizar("tipo_servicio", event.target.value)}
               className={inputClass}
@@ -133,6 +186,8 @@ function PortalNuevoArchivoPage() {
               Marca vehículo
             </span>
             <input
+              name="marca_vehiculo"
+              maxLength={100}
               value={form.marca_vehiculo}
               onChange={(event) => actualizar("marca_vehiculo", event.target.value)}
               className={inputClass}
@@ -144,6 +199,8 @@ function PortalNuevoArchivoPage() {
               Modelo vehículo
             </span>
             <input
+              name="modelo_vehiculo"
+              maxLength={100}
               value={form.modelo_vehiculo}
               onChange={(event) => actualizar("modelo_vehiculo", event.target.value)}
               className={inputClass}
@@ -155,6 +212,8 @@ function PortalNuevoArchivoPage() {
               Año vehículo
             </span>
             <input
+              name="anio_vehiculo"
+              maxLength={20}
               value={form.anio_vehiculo}
               onChange={(event) => actualizar("anio_vehiculo", event.target.value)}
               className={inputClass}
@@ -166,6 +225,8 @@ function PortalNuevoArchivoPage() {
               ECU / HW / SW
             </span>
             <input
+              name="ecu_info"
+              maxLength={4000}
               value={form.ecu_info}
               onChange={(event) => actualizar("ecu_info", event.target.value)}
               className={inputClass}
@@ -178,6 +239,8 @@ function PortalNuevoArchivoPage() {
               Observaciones
             </span>
             <textarea
+              name="observaciones_cliente"
+              maxLength={8000}
               value={form.observaciones_cliente}
               onChange={(event) => actualizar("observaciones_cliente", event.target.value)}
               className={`${inputClass} min-h-[120px]`}
@@ -206,4 +269,3 @@ function PortalNuevoArchivoPage() {
 }
 
 export default PortalNuevoArchivoPage;
-
