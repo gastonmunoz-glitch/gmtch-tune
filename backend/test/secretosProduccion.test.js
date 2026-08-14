@@ -26,7 +26,9 @@ const assertErrorSeguro = (variable, valor, env) => {
       assert.ok(error instanceof SecretoProduccionConfigError);
       assert.equal(error.variable, variable);
       assert.equal(error.message, `${variable} invalido en produccion.`);
-      assert.equal(error.message.includes(String(valor)), false);
+      if (String(valor)) {
+        assert.equal(error.message.includes(String(valor)), false);
+      }
       return true;
     }
   );

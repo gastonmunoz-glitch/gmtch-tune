@@ -4,6 +4,11 @@ const { Op } = require("sequelize");
 const { PortalUsuario, PortalCuenta, PortalAuditoriaEvento } = require("../models");
 const { PORTAL_JWT_SECRET } = require("../middleware/portalAuthMiddleware");
 
+// Hash bcrypt valido para igualar el costo temporal cuando el identificador no existe.
+// No representa una credencial y su resultado nunca habilita autenticacion.
+const HASH_DUMMY_LOGIN_PORTAL =
+  "$2b$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy";
+
 const limpiarTexto = (valor) => {
   if (valor === null || valor === undefined) return "";
   return String(valor).trim();
@@ -65,26 +70,23 @@ const registrarEventoPortal = async ({
       creado_por,
     });
   } catch (error) {
-    console.warn("AUDITORIA PORTAL NO REGISTRADA:", error.message);
+    console.warn("AUDITORIA PORTAL NO REGISTRADA", {
+      codigo: error?.code || error?.name || "PORTAL_AUDIT_ERROR",
+    });
   }
 };
 
-const tipoIdentificador = (identificador) =>
-  String(identificador || "").includes("@") ? "email" : "username";
-
-const logDebugLoginPortal = ({ identificador, usuario = null, cuenta = null, causa }) => {
-  console.warn("PORTAL_LOGIN_DEBUG", {
-    identificador_tipo: tipoIdentificador(identificador),
-    usuario_encontrado: Boolean(usuario),
-    cuenta_encontrada: Boolean(cuenta),
-    usuario_activo: usuario ? Boolean(usuario.activo && usuario.aprobado) : null,
-    cuenta_activa: cuenta ? Boolean(cuenta.activo && cuenta.aprobado) : null,
-    causa,
-  });
+const logDebugLoginPortal = (causa) => {
+  if (process.env.NODE_ENV === "production") return;
+  console.warn("PORTAL_LOGIN_DEBUG", { causa });
 };
 
-const contarFallosRecientes = async (identificador) => {
-  if (!identificador) return 0;
+const obtenerIpSolicitud = (req) =>
+  req?.ip || req?.headers?.["x-forwarded-for"] || null;
+
+const contarFallosRecientes = async (req) => {
+  const ip = obtenerIpSolicitud(req);
+  if (!ip) return 0;
 
   try {
     const desde = new Date(Date.now() - 15 * 60 * 1000);
@@ -95,56 +97,38 @@ const contarFallosRecientes = async (identificador) => {
         createdAt: {
           [Op.gte]: desde,
         },
-        metadata: {
-          [Op.contains]: {
-            email: identificador,
-          },
-        },
+        ip,
       },
     });
   } catch (error) {
-    console.warn("NO SE PUDO CONTAR LOGIN_FALLIDO:", error.message);
+    console.warn("NO SE PUDO CONTAR LOGIN_FALLIDO", {
+      codigo: error?.code || error?.name || "PORTAL_LOGIN_COUNT_ERROR",
+    });
     return 0;
   }
 };
 
-const registrarLoginFallido = async (req, causa, identificador, usuario = null, cuenta = null) => {
-  console.warn("LOGIN PORTAL FALLIDO:", {
-    causa,
-    identificador_tipo: tipoIdentificador(identificador),
-    usuarioId: usuario?.id || null,
-    cuentaId: cuenta?.id || usuario?.cuentaId || null,
-  });
+const registrarLoginFallido = async (req, causa) => {
+  if (process.env.NODE_ENV !== "production") {
+    console.warn("LOGIN PORTAL FALLIDO", { causa });
+  }
 
   await registrarEventoPortal({
     req,
-    cuentaId: cuenta?.id || usuario?.cuentaId || null,
-    usuarioId: usuario?.id || null,
     tipo: "LOGIN_FALLIDO",
     resultado: "ERROR",
-    descripcion: causa,
-    metadata: {
-      email: identificador,
-      identificador,
-      identificador_tipo: tipoIdentificador(identificador),
-      causa,
-    },
+    descripcion: "Intento de login portal rechazado",
   });
 
-  const fallos = await contarFallosRecientes(identificador);
+  const fallos = await contarFallosRecientes(req);
 
   if (fallos >= 5) {
     await registrarEventoPortal({
       req,
-      cuentaId: cuenta?.id || usuario?.cuentaId || null,
-      usuarioId: usuario?.id || null,
       tipo: "INTENTO_SOSPECHOSO",
       resultado: "ALERTA",
-      descripcion: "Multiples intentos fallidos de login portal",
+      descripcion: "Multiples intentos fallidos de login portal desde una misma IP",
       metadata: {
-        email: identificador,
-        identificador,
-        identificador_tipo: tipoIdentificador(identificador),
         fallos_15_min: fallos,
       },
     });
@@ -178,8 +162,6 @@ const mapearUsuario = (usuario) => ({
 
 const loginPortal = async (req, res) => {
   try {
-    await prepararColumnasPortalUsuario();
-
     const identificador = limpiarTexto(
       req.body.identificador || req.body.email
     ).toLowerCase();
@@ -191,6 +173,8 @@ const loginPortal = async (req, res) => {
       });
     }
 
+    await prepararColumnasPortalUsuario();
+
     const usuario = await PortalUsuario.findOne({
       where: {
         [Op.or]: [{ email: identificador }, { username: identificador }],
@@ -198,28 +182,43 @@ const loginPortal = async (req, res) => {
     });
 
     if (!usuario) {
-      logDebugLoginPortal({
-        identificador,
-        causa: "usuario_no_existe",
+      await bcrypt.compare(password, HASH_DUMMY_LOGIN_PORTAL);
+      logDebugLoginPortal("usuario_no_existe");
+      await registrarLoginFallido(req, "usuario_no_existe");
+      return res.status(401).json({
+        error: "Credenciales inválidas",
       });
-      await registrarLoginFallido(req, "usuario_no_existe", identificador);
+    }
+
+    const passwordTieneHash = PortalUsuario.pareceHashBcrypt(usuario.password);
+    let isMatch;
+
+    if (passwordTieneHash) {
+      isMatch = await bcrypt.compare(password, usuario.password);
+    } else {
+      await bcrypt.compare(password, HASH_DUMMY_LOGIN_PORTAL);
+      isMatch = password === usuario.password;
+
+      if (isMatch) {
+        if (process.env.NODE_ENV !== "production") {
+          console.warn("LOGIN PORTAL CREDENCIAL LEGACY ACTUALIZADA");
+        }
+        const passwordHash = await bcrypt.hash(password, 10);
+        await usuario.update({ password: passwordHash });
+      }
+    }
+
+    if (!isMatch) {
+      logDebugLoginPortal("password_invalida");
+      await registrarLoginFallido(req, "password_invalida");
       return res.status(401).json({
         error: "Credenciales inválidas",
       });
     }
 
     if (!usuario.activo || !usuario.aprobado) {
-      logDebugLoginPortal({
-        identificador,
-        usuario,
-        causa: "usuario_inactivo",
-      });
-      await registrarLoginFallido(
-        req,
-        "usuario_inactivo",
-        identificador,
-        usuario
-      );
+      logDebugLoginPortal("usuario_inactivo");
+      await registrarLoginFallido(req, "usuario_inactivo");
       return res.status(403).json({
         error: "El usuario está inactivo",
       });
@@ -228,50 +227,10 @@ const loginPortal = async (req, res) => {
     const cuenta = await PortalCuenta.findByPk(usuario.cuentaId);
 
     if (!cuenta || !cuenta.activo || !cuenta.aprobado) {
-      logDebugLoginPortal({
-        identificador,
-        usuario,
-        cuenta,
-        causa: "cuenta_inactiva",
-      });
-      await registrarLoginFallido(
-        req,
-        "cuenta_inactiva",
-        identificador,
-        usuario,
-        cuenta
-      );
+      logDebugLoginPortal("cuenta_inactiva");
+      await registrarLoginFallido(req, "cuenta_inactiva");
       return res.status(403).json({
         error: "La cuenta Master está inactiva",
-      });
-    }
-
-    let isMatch = await bcrypt.compare(password, usuario.password);
-
-    if (!isMatch && !PortalUsuario.pareceHashBcrypt(usuario.password)) {
-      isMatch = password === usuario.password;
-
-      if (isMatch) {
-        console.warn("LOGIN PORTAL MIGRO PASSWORD PLANO A HASH:", {
-          usuarioId: usuario.id,
-          cuentaId: cuenta.id,
-          email: usuario.email,
-        });
-        const passwordHash = await bcrypt.hash(password, 10);
-        await usuario.update({ password: passwordHash });
-      }
-    }
-
-    if (!isMatch) {
-      logDebugLoginPortal({
-        identificador,
-        usuario,
-        cuenta,
-        causa: "password_invalida",
-      });
-      await registrarLoginFallido(req, "password_invalida", identificador, usuario, cuenta);
-      return res.status(401).json({
-        error: "Credenciales inválidas",
       });
     }
 
@@ -289,8 +248,7 @@ const loginPortal = async (req, res) => {
       tipo: "LOGIN_OK",
       resultado: "OK",
       descripcion: "Login portal correcto",
-      metadata: { email: usuario.email, username: usuario.username || null },
-      creado_por: usuario.email,
+      creado_por: usuario.id,
     });
 
     const portalToken = jwt.sign(
@@ -313,7 +271,9 @@ const loginPortal = async (req, res) => {
       cuenta: mapearCuenta(cuenta),
     });
   } catch (error) {
-    console.error("ERROR LOGIN PORTAL:", error);
+    console.error("ERROR LOGIN PORTAL", {
+      codigo: error?.code || error?.name || "PORTAL_LOGIN_ERROR",
+    });
 
     res.status(500).json({
       error: mensajeErrorServidor(error),
@@ -334,7 +294,7 @@ const mePortal = async (req, res) => {
       tipo: "PRESENCIA",
       resultado: "OK",
       descripcion: "Actividad portal externa",
-      creado_por: req.portal.usuario.email,
+      creado_por: req.portal.usuario.id,
     });
 
     res.json({

@@ -5,8 +5,41 @@ const helmet = require("helmet");
 const rateLimit = require("express-rate-limit");
 const path = require("path");
 const fs = require("fs");
-const sequelize = require("./src/config/database");
+
+dotenv.config({ path: path.join(__dirname, ".env") });
+
+const {
+  validarSecretosProduccion,
+} = require("./src/services/secretosProduccionService");
+
+const registrarErrorConfiguracionInicial = (etapa, error) => {
+  process.exitCode = 1;
+  console.error("ERROR AL ARRANCAR", {
+    etapa,
+    codigo: error?.codigo || error?.code || error?.name || "CONFIGURACION_INVALIDA",
+  });
+};
+
+try {
+  validarSecretosProduccion(process.env);
+} catch (error) {
+  registrarErrorConfiguracionInicial("CONFIGURACION_SECRETOS", error);
+  throw error;
+}
+
+let sequelize;
+try {
+  sequelize = require("./src/config/database");
+} catch (error) {
+  registrarErrorConfiguracionInicial("CONFIGURACION_POSTGRESQL", error);
+  throw error;
+}
+
 const { QueryTypes } = require("sequelize");
+const {
+  crearCorsOptions,
+  obtenerOrigenesPermitidos,
+} = require("./src/config/cors");
 const {
   esRutaConMetadatosPrivados,
   sanitizarMetadatosArchivo,
@@ -14,23 +47,21 @@ const {
 const {
   bloquearUploadsPublicos,
 } = require("./src/middleware/bloquearUploadsPublicos");
-const {
-  validarSecretosProduccion,
-} = require("./src/services/secretosProduccionService");
-
-dotenv.config();
-
 console.log("SERVER VERSION: GARAGE-FILA-PAGOS-VEHICULOS-DIRECT-V6-2026-06-22");
 
-// Railway/prod required envs:
-// NODE_ENV=production, JWT_SECRET, PORTAL_JWT_SECRET, FRONTEND_URL,
-// FRONTEND_URLS, ENABLE_WEB_PUSH=false, ENABLE_INTERNAL_AUTOMATIONS=false,
-// VAPID_SUBJECT=mailto:contacto@gmtchtune.com, PORTAL_UPLOAD_MAX_MB=50.
-validarSecretosProduccion(process.env);
+// Railway/prod: NODE_ENV, DATABASE_URL, JWT_SECRET y PORTAL_JWT_SECRET.
+// El resto de variables operativas e integraciones se documenta en .env.example.
 
 const app = express();
 app.set("trust proxy", 1);
 app.disable("x-powered-by");
+
+const estadoArranque = {
+  estado: "INICIALIZANDO",
+  etapa: "CONFIGURACION",
+  listo: false,
+  componentesOpcionalesFallidos: new Set(),
+};
 
 // ====================== CARPETAS UPLOADS ======================
 
@@ -47,73 +78,9 @@ if (!fs.existsSync(fotosPath)) {
 
 // ====================== CORS ======================
 
-const allowedOrigins = [
-  "http://localhost:5173",
-  "http://127.0.0.1:5173",
-  "https://gmtchtune.com",
-  "https://www.gmtchtune.com",
-  "https://abundant-emotion-production-830a.up.railway.app",
-  process.env.FRONTEND_URL,
-  ...(process.env.FRONTEND_URLS || "")
-    .split(",")
-    .map((origin) => origin.trim())
-    .filter(Boolean),
-].filter(Boolean);
-
-const isAllowedOrigin = (origin) => !origin || allowedOrigins.includes(origin);
-
-const corsOptions = {
-  origin: function (origin, callback) {
-    if (!origin) {
-      return callback(null, true);
-    }
-
-    if (isAllowedOrigin(origin)) {
-      return callback(null, true);
-    }
-
-    console.warn("CORS bloqueado para origin:", origin);
-    return callback(new Error("Origen no permitido por CORS"));
-  },
-  methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-  allowedHeaders: [
-    "Content-Type",
-    "Authorization",
-    "X-Requested-With",
-    "Accept",
-    "Origin",
-  ],
-  exposedHeaders: ["Content-Disposition"],
-  credentials: true,
-  optionsSuccessStatus: 204,
-};
-
-app.use((req, res, next) => {
-  const origin = req.headers.origin;
-
-  if (origin && isAllowedOrigin(origin)) {
-    res.header("Access-Control-Allow-Origin", origin);
-  }
-
-  res.header("Vary", "Origin");
-  res.header("Access-Control-Allow-Credentials", "true");
-  res.header("Access-Control-Expose-Headers", "Content-Disposition");
-  res.header(
-    "Access-Control-Allow-Methods",
-    "GET,POST,PUT,PATCH,DELETE,OPTIONS"
-  );
-  res.header(
-    "Access-Control-Allow-Headers",
-    "Content-Type, Authorization, X-Requested-With, Accept, Origin"
-  );
-
-  if (req.method === "OPTIONS") {
-    return res.sendStatus(204);
-  }
-
-  next();
-});
-
+const allowedOrigins = obtenerOrigenesPermitidos(process.env);
+const corsOptions = crearCorsOptions({ env: process.env });
+app.options("*", cors(corsOptions));
 app.use(cors(corsOptions));
 
 app.use(
@@ -217,7 +184,6 @@ const portalDownloadRateLimiter = crearRateLimiter({
 });
 
 app.post("/api/auth/login", loginRateLimiter);
-app.post("/api/portal/auth/login", portalLoginRateLimiter);
 app.post("/api/portal/admin/usuarios/:id/reset-password", portalAdminSensitiveRateLimiter);
 app.post("/api/portal/files", portalUploadRateLimiter);
 app.get("/api/portal/files/:id/descargar-mod", portalDownloadRateLimiter);
@@ -244,13 +210,30 @@ app.get("/", (req, res) => {
 });
 
 app.get("/api/health", (req, res) => {
-  res.json({
-    ok: true,
-    message: "Backend Gmtch Tune funcionando",
+  const status = estadoArranque.listo ? 200 : 503;
+
+  res.status(status).json({
+    ok: estadoArranque.listo,
+    status: estadoArranque.estado,
+    degraded: estadoArranque.componentesOpcionalesFallidos.size > 0,
+    message: estadoArranque.listo
+      ? "Backend Gmtch Tune funcionando"
+      : "Backend Gmtch Tune inicializando",
     version: "GARAGE-FILA-PAGOS-VEHICULOS-DIRECT-V6-2026-06-22",
     environment: process.env.NODE_ENV || "development",
   });
 });
+
+app.use((req, res, next) => {
+  if (estadoArranque.listo) return next();
+
+  return res.status(503).json({
+    error: "service_starting",
+    message: "El servicio se esta inicializando. Intenta nuevamente en unos segundos.",
+  });
+});
+
+app.post("/api/portal/auth/login", portalLoginRateLimiter);
 
 // ====================== IMPORTAR RUTAS ======================
 
@@ -1611,9 +1594,20 @@ app.use((req, res) => {
 // ====================== MANEJO GENERAL DE ERRORES ======================
 
 app.use((err, req, res, next) => {
+  if (err?.type === "entity.parse.failed") {
+    console.warn("INVALID_JSON", {
+      metodo: req.method,
+      ruta: req.path,
+    });
+
+    return res.status(400).json({
+      error: "invalid_json",
+    });
+  }
+
   console.error("ERROR GENERAL BACKEND:", err);
 
-  res.status(err.status || 500).json({
+  return res.status(err.status || 500).json({
     error:
       process.env.NODE_ENV === "production"
         ? "Error interno del servidor"
@@ -1866,70 +1860,167 @@ const prepararBaseDatos = async () => {
 
     console.log("Base de datos preparada para garage, fila y pagos");
   } catch (error) {
-    console.warn("No se pudo preparar base de datos:", error.message);
+    console.error("PREPARACION_BASE_DATOS_FALLIDA", {
+      codigo: error?.code || error?.name || "DATABASE_PREPARATION_ERROR",
+    });
+    throw error;
   }
 };
 
 
 // ====================== INICIAR SERVIDOR ======================
 
+let servidorHttp = null;
+
+const resolverPuerto = (valor, env = process.env) => {
+  const valorNormalizado = String(valor ?? "").trim();
+
+  if (!valorNormalizado) {
+    if (env.NODE_ENV === "production") {
+      const error = new Error("Railway no inyecto PORT.");
+      error.name = "ServerConfigError";
+      error.codigo = "PORT_NO_DISPONIBLE";
+      throw error;
+    }
+
+    return 5000;
+  }
+
+  const puerto = Number(valorNormalizado);
+
+  if (!Number.isInteger(puerto) || puerto < 1 || puerto > 65535) {
+    const error = new Error("PORT invalido.");
+    error.name = "ServerConfigError";
+    error.codigo = "PORT_INVALIDO";
+    throw error;
+  }
+
+  return puerto;
+};
+
+const abrirPuertoHttp = async () => {
+  if (servidorHttp) return servidorHttp;
+
+  const puerto = resolverPuerto(process.env.PORT, process.env);
+
+  servidorHttp = await new Promise((resolve, reject) => {
+    const servidor = app.listen(puerto, "0.0.0.0");
+    const alFallar = (error) => reject(error);
+
+    servidor.once("error", alFallar);
+    servidor.once("listening", () => {
+      servidor.off("error", alFallar);
+      resolve(servidor);
+    });
+  });
+
+  console.log(`SERVIDOR ESCUCHANDO EN PUERTO ${puerto}; INICIALIZANDO SERVICIOS`);
+  return servidorHttp;
+};
+
+const ejecutarEtapaCritica = async (etapa, tarea) => {
+  estadoArranque.etapa = etapa;
+  await tarea();
+};
+
+const registrarFalloOpcional = (componente, error) => {
+  estadoArranque.componentesOpcionalesFallidos.add(componente);
+  console.warn("COMPONENTE_OPCIONAL_NO_DISPONIBLE", {
+    componente,
+    codigo: error?.code || error?.name || "OPTIONAL_COMPONENT_ERROR",
+  });
+};
+
+const finalizarProcesoCritico = ({
+  servidor,
+  salir = (codigo) => process.exit(codigo),
+  crearTimeout = setTimeout,
+  cancelarTimeout = clearTimeout,
+  timeoutMs = 5000,
+} = {}) => {
+  process.exitCode = 1;
+
+  if (!servidor) {
+    salir(1);
+    return;
+  }
+
+  const salidaForzada = crearTimeout(() => salir(1), timeoutMs);
+
+  try {
+    servidor.close(() => {
+      cancelarTimeout(salidaForzada);
+      salir(1);
+    });
+  } catch (errorCierre) {
+    cancelarTimeout(salidaForzada);
+    console.error("ERROR AL CERRAR SERVIDOR", {
+      codigo: errorCierre?.code || errorCierre?.name || "SERVER_CLOSE_ERROR",
+    });
+    salir(1);
+  }
+};
+
+const iniciarComponentesOpcionales = () => {
+  Promise.resolve()
+    .then(() => prepararColumnasOmnicanal())
+    .then(() => console.log("COLUMNAS OMNICANAL VERIFICADAS"))
+    .catch((error) => registrarFalloOpcional("OMNICANAL", error));
+
+  try {
+    iniciarSchedulerInterno();
+  } catch (error) {
+    registrarFalloOpcional("SCHEDULER_INTERNO", error);
+  }
+};
+
 const startServer = async () => {
   try {
-    await prepararBaseDatos();
+    await abrirPuertoHttp();
 
-    await sequelize.sync();
+    await ejecutarEtapaCritica("POSTGRESQL", () => sequelize.authenticate());
+    console.log("CONEXION POSTGRESQL VERIFICADA");
+
+    await ejecutarEtapaCritica("PREPARACION_BASE_DATOS", prepararBaseDatos);
+
+    await ejecutarEtapaCritica("SINCRONIZACION_MODELOS", () => sequelize.sync());
     console.log("BASE DE DATOS SINCRONIZADA SIN ALTER AUTOMÁTICO");
 
-    const empresaGmtch = await asegurarEmpresaPrincipalGmtch();
+    let empresaGmtch;
+    await ejecutarEtapaCritica("EMPRESA_PRINCIPAL", async () => {
+      empresaGmtch = await asegurarEmpresaPrincipalGmtch();
+    });
     console.log("EMPRESA PRINCIPAL GMTCH VERIFICADA");
 
-    await prepararColumnasOmnicanal();
-    console.log("COLUMNAS OMNICANAL VERIFICADAS");
-
-    const ownerBootstrap = await asegurarOwnerInicial(empresaGmtch);
+    let ownerBootstrap;
+    await ejecutarEtapaCritica("OWNER_BOOTSTRAP", async () => {
+      ownerBootstrap = await asegurarOwnerInicial(empresaGmtch);
+    });
     if (ownerBootstrap.creado) {
       console.log("OWNER inicial creado mediante bootstrap seguro");
     } else {
       console.log("OWNER inicial verificado");
     }
 
-    const PORT = process.env.PORT || 5000;
+    estadoArranque.etapa = "LISTO";
+    estadoArranque.estado = "LISTO";
+    estadoArranque.listo = true;
 
-    app.listen(PORT, "0.0.0.0", () => {
-      console.log(`SERVIDOR ESCUCHANDO EN PUERTO ${PORT}`);
+    console.log("BACKEND LISTO PARA RECIBIR TRAFICO");
+    iniciarComponentesOpcionales();
 
-      console.log("Endpoints activos:");
-      console.log("   /");
-      console.log("   /api/health");
-      console.log("   /api/auth/test");
-      console.log("   /api/auth/login");
-      console.log("   /api/auth/me");
-      console.log("   /api/webhooks/meta");
-      console.log("   /api/portal/auth/login");
-      console.log("   /api/portal/files");
-      console.log("   /api/portal/creditos");
-      console.log("   /api/portal/mensajes");
-      console.log("   /api/portal/admin");
-      console.log("   /api/mensajes");
-      console.log("   /api/usuarios");
-      console.log("   /api/clientes");
-      console.log("   /api/vehiculos DIRECT-SERVER-V6");
-      console.log("   /api/ordenes");
-      console.log("   /api/diagnosticos");
-      console.log("   /api/archivos-ecu");
-      console.log("   /api/fotos");
-      console.log("   /api/notificaciones");
-      console.log("   /api/push");
-      console.log("   /api/automatizaciones/scheduler/status");
-
-      iniciarSchedulerInterno();
-    });
+    return servidorHttp;
   } catch (error) {
-    console.error(
-      "ERROR AL ARRANCAR:",
-      error?.codigo || error?.name || "ERROR_INICIO_NO_CLASIFICADO"
-    );
-    process.exit(1);
+    estadoArranque.estado = "ERROR";
+    estadoArranque.listo = false;
+
+    console.error("ERROR AL ARRANCAR", {
+      etapa: estadoArranque.etapa,
+      codigo: error?.codigo || error?.code || error?.name || "ERROR_INICIO_NO_CLASIFICADO",
+    });
+
+    finalizarProcesoCritico({ servidor: servidorHttp });
+    return null;
   }
 };
 
@@ -1937,4 +2028,10 @@ if (require.main === module) {
   startServer();
 }
 
-module.exports = { app, startServer };
+module.exports = {
+  app,
+  estadoArranque,
+  finalizarProcesoCritico,
+  resolverPuerto,
+  startServer,
+};
